@@ -8,11 +8,30 @@
  * Secrets: ADMIN_SECRET, ROTATION_SECRET, LUAOBF_API_KEY (optional)
  * Vars: SITE_NAME
  */
+const SITE_ORIGIN = "https://greedyhudzell.xyz";
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": SITE_ORIGIN,
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  Vary: "Origin",
 };
+/* Per-isolate flood guard. Edge rate limiting is the real gate; this is the
+   backstop for whatever slips past it (distributed IPs, colo-local bursts). */
+const RATE_BUCKETS = new Map();
+function localRateLimit(ip, limit = 120, windowMs = 10000) {
+  if (!ip) return true;
+  const t = Date.now();
+  const bucket = RATE_BUCKETS.get(ip);
+  if (!bucket || t - bucket.t > windowMs) {
+    RATE_BUCKETS.set(ip, { t, n: 1 });
+    return true;
+  }
+  bucket.n += 1;
+  if (RATE_BUCKETS.size > 5000) {
+    for (const [k, v] of RATE_BUCKETS) if (t - v.t > windowMs) RATE_BUCKETS.delete(k);
+  }
+  return bucket.n <= limit;
+}
 const SESSION_TTL = 30 * 60;
 const KEY_TTL = 24 * 60 * 60;
 const PLAN_TTL = {
@@ -72,6 +91,10 @@ function html(body, status = 200, extraHeaders = {}) {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
       ...extraHeaders,
     },
   });
@@ -881,14 +904,14 @@ async function handleValidate(request, env) {
   const username = typeof body.username === "string" ? body.username.trim() : "";
   const discordId = String(body.discord_id || body.discordId || "").replace(/\D/g, "") || null;
   const hwid = typeof body.hwid === "string" ? body.hwid.trim().slice(0, 128) : "";
-  // multi-game router (loader sends game: parkour | rails | desert). Unknown = parkour.
-  const gameRaw = typeof body.game === "string" ? body.game.trim().toLowerCase() : "parkour";
-  const gameId = gameRaw === "rails" || gameRaw === "desert" ? gameRaw : "parkour";
+  // Greedy Hudzell is PARKOUR Legacy only. The old game router is gone; any
+  // `game` field an old loader still sends is ignored.
   // keys: explicit list wins, single key appended for old loaders
   let candidates = [];
   if (Array.isArray(body.keys)) candidates = body.keys.filter((k) => typeof k === "string").map((k) => k.trim()).filter(Boolean);
   if (typeof body.key === "string" && body.key.trim()) candidates.push(body.key.trim());
-  candidates = [...new Set(candidates)].slice(0, 10);
+  // junk never reaches D1: keys are [A-Za-z0-9_.:-], 6-96 chars
+  candidates = [...new Set(candidates)].filter((k) => /^[A-Za-z0-9_.:-]{6,96}$/.test(k)).slice(0, 10);
   if (!username) return json({ valid: false, reason: "missing_key_or_username" });
 
   // ---- 5.2.1: key-required script. No keys = no script, no free session. ----
@@ -1062,11 +1085,11 @@ async function handleValidate(request, env) {
       if (link && link.discord_id) verified = true;
     } catch (_) {}
   }
-  const script = await fetchSecretScript(env, testing, gameId);
+  const script = await fetchSecretScript(env, testing);
   return json({
     valid: true,
     key,
-    game: gameId,
+    game: "parkour",
     expires_at: record.expires_at,
     plan: record.plan || "day",
     username: username,
@@ -3096,38 +3119,48 @@ async function isGuildMember(env, discordId) {
     return false;
   }
 }
-// private repo script fetch (multi-game). Needs GITHUB_TOKEN secret.
-// parkour: greedy.lua / greedytesting.lua (gh-secret)
-// rails:   greedyrails.lua (gh-secret; override via RAILS_SECRET_REPO/FILE)
-// desert:  greedydesert.lua (DESERT_SECRET_REPO, default purrguy/gh-secret)
-async function fetchSecretScript(env, testing, game) {
+// private repo script fetch (single game: PARKOUR Legacy).
+// Hub: greedy.lua / greedytesting.lua in gh-secret (override via GH_SECRET_*).
+// Cached in Workers cache with a 5-minute freshness window and stale fallback,
+// so a GitHub outage cannot take /validate down with it.
+const HUB_TTL_MS = 5 * 60 * 1000;
+async function fetchSecretScript(env, testing) {
   const token = env.GITHUB_TOKEN || "";
   if (!token) return { ok: false, reason: "no_github_token" };
-  const g = game === "rails" ? "rails" : game === "desert" ? "desert" : "parkour";
-  let repo, file;
-  if (g === "rails") {
-    repo = env.RAILS_SECRET_REPO || "purrguy/gh-secret";
-    file = testing ? (env.RAILS_SECRET_TESTING_FILE || env.RAILS_SECRET_FILE || "greedyrails.lua")
-                   : (env.RAILS_SECRET_FILE || "greedyrails.lua");
-  } else if (g === "desert") {
-    repo = env.DESERT_SECRET_REPO || "purrguy/gh-secret";
-    file = testing ? (env.DESERT_SECRET_TESTING_FILE || env.DESERT_SECRET_FILE || "greedydesert.lua")
-                   : (env.DESERT_SECRET_FILE || "greedydesert.lua");
-  } else {
-    repo = env.GH_SECRET_REPO || "purrguy/gh-secret";
-    file = testing ? (env.GH_SECRET_TESTING_FILE || "greedytesting.lua")
-                   : (env.GH_SECRET_FILE || "greedy.lua");
+  const repo = env.GH_SECRET_REPO || "purrguy/gh-secret";
+  const file = testing ? (env.GH_SECRET_TESTING_FILE || "greedytesting.lua")
+                       : (env.GH_SECRET_FILE || "greedy.lua");
+  const key = `https://greedyhudzell.xyz/__hub/${testing ? "testing" : "live"}/${file}`;
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  let stale = null;
+  if (cache) {
+    try {
+      const hit = await cache.match(key);
+      if (hit) {
+        const text = await hit.text();
+        const at = Number(hit.headers.get("x-cached-at") || 0);
+        if (text && Date.now() - at < HUB_TTL_MS) return { ok: true, script: text, file, cached: true };
+        if (text) stale = text;
+      }
+    } catch (_) {}
   }
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/contents/${file}`, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.raw", "User-Agent": "greedyhudzell-worker" },
     });
-    if (!res.ok) return { ok: false, reason: "github_" + res.status };
+    if (!res.ok) return stale ? { ok: true, script: stale, file, stale: true } : { ok: false, reason: "github_" + res.status };
     const text = await res.text();
-    if (!text || text.length < 40) return { ok: false, reason: "empty_script" };
+    if (!text || text.length < 40) return stale ? { ok: true, script: stale, file, stale: true } : { ok: false, reason: "empty_script" };
+    if (cache) {
+      try {
+        await cache.put(key, new Response(text, {
+          headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "max-age=3600", "x-cached-at": String(Date.now()) },
+        }));
+      } catch (_) {}
+    }
     return { ok: true, script: text, file };
   } catch (e) {
-    return { ok: false, reason: "fetch_failed" };
+    return stale ? { ok: true, script: stale, file, stale: true } : { ok: false, reason: "fetch_failed" };
   }
 }
 function getDiscordBotToken(env) {
@@ -4360,6 +4393,12 @@ export default {
       let path = url.pathname;
       if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
       if (path === "") path = "/";
+
+      // Cheap flood guard on the endpoints that cost D1 / GitHub calls.
+      const guardPath = path === "/validate" || path.startsWith("/api/");
+      if (guardPath && !localRateLimit(getClientIP(request), 120, 10000)) {
+        return json({ valid: false, reason: "rate_limited", message: "Too many requests, slow down." }, 429);
+      }
 
       // РЕДИРЕКТ — сразу, до любого html на "/"
       if (request.method === "GET" && path === "/") {
