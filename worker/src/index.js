@@ -2717,7 +2717,7 @@ function statusPage() {
       <tr><th>Component</th><th>Note</th></tr>
       <tr><td>Website</td><td>Online</td></tr>
       <tr><td>/validate</td><td>Key API</td></tr>
-      <tr><td>/loader.lua</td><td>v5.2.6 (PARKOUR Legacy gate + hub in one)</td></tr>
+      <tr><td>/loader.lua</td><td>Obfuscated build (key gate + hub in one)</td></tr>
       <tr><td>Work.ink free keys</td><td>Third-party flow</td></tr>
       <tr><td>Discord bot</td><td>Keys / verify / updates</td></tr>
     </table>
