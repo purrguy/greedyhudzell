@@ -1165,20 +1165,21 @@ async function handleValidate(request, env) {
 
   const timestamp = now();
   await env.DB.prepare(`UPDATE keys SET executed = 1, last_execution = ? WHERE key = ?`).bind(timestamp, key).run();
-  // testing-build executions are logged to Discord (same logs channel)
-  // with HWID + key + user so sellers can see who runs what. Best-effort:
-  // logging must never break validation. (record.testing read inline —
-  // the `testing` const is declared further below.)
-  if (record.testing === 1) {
+  // Executions are logged to Discord (same logs channel) with FULL HWID +
+  // key + user + IP so sellers can see who runs what. Best-effort: logging
+  // must never break validation. Skip runtime check_only probes.
+  if (body.check_only !== true && body.meta_only !== true) {
     try {
       const ch = env.DISCORD_LOGS_CHANNEL || "";
       if (ch) {
         const uid = String(body.user_id || body.userId || body.roblox_id || "").replace(/\D/g, "");
-        const content = "Testing exec | key `" + key + "` | user `" + username + "`"
+        const isTesting = record.testing === 1;
+        const content = (isTesting ? "Testing exec" : "Exec") + " | key `" + key + "` | user `" + username + "`"
           + (uid ? " (" + uid + ")" : "")
           + " | plan `" + (record.plan || "?") + "`"
           + (hwid ? " | HWID `" + hwid + "`" : " | HWID none")
           + (hwidFree ? " | UNIVERSAL" : "")
+          + (isTesting ? " | TESTING" : "")
           + " | IP `" + requestIpForLog(request) + "`";
         await discordApi(env, "POST", "/channels/" + ch + "/messages", { content: content.slice(0, 1900) });
       }
@@ -1399,9 +1400,33 @@ async function handleAdminRevoke(request, env) {
   }
   const key = typeof body.key === "string" ? body.key.trim() : "";
   if (!key) return json({ success: false, reason: "missing_key" }, 400);
-  const result = await env.DB.prepare(`UPDATE keys SET revoked = 1 WHERE key = ?`).bind(key).run();
-  if (!result.meta.changes) return json({ success: false, reason: "key_not_found" }, 404);
-  return json({ success: true });
+  const record = await env.DB.prepare(`SELECT * FROM keys WHERE key = ? LIMIT 1`).bind(key).first();
+  if (!record) return json({ success: false, reason: "key_not_found" }, 404);
+  const alreadyRevoked = record.revoked === 1;
+  if (!alreadyRevoked) {
+    await env.DB.prepare(`UPDATE keys SET revoked = 1 WHERE key = ?`).bind(key).run();
+  }
+  try {
+    await discordLog(
+      env,
+      "Key revoked | key `" + key + "`"
+        + " | user `" + (record.username || "?") + "`"
+        + " | plan `" + (record.plan || "?") + "`"
+        + " | HWID `" + (record.hwid || "none") + "`"
+        + (alreadyRevoked ? " | already revoked" : "")
+        + (body.by_discord ? " | by `" + String(body.by_discord).replace(/\D/g, "") + "`" : "")
+        + " | IP `" + requestIpForLog(request) + "`"
+    );
+  } catch (_) {}
+  return json({
+    success: true,
+    key: record.key,
+    username: record.username || "",
+    plan: record.plan || "day",
+    hwid: record.hwid || null,
+    discord_id: record.discord_id != null ? String(record.discord_id) : null,
+    already_revoked: alreadyRevoked,
+  });
 }
 async function handleAdminKey(request, env, key) {
   if (!adminAuthorized(request, env)) return json({ error: "Unauthorized" }, 401);
@@ -4622,11 +4647,20 @@ async function handleSessionJoin(request, env) {
   const token = env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN;
   if (!token) return json({ ok: false, error: "no bot token" }, 500);
   const ch = "1438999670075686912";
+  const key = typeof body.key === "string" ? body.key.trim().slice(0, 120) : "";
+  let joinHwid = typeof body.hwid === "string" ? body.hwid.trim().slice(0, 128) : "";
+  if (!joinHwid && key) {
+    try {
+      const row = await env.DB.prepare(`SELECT hwid FROM keys WHERE key = ? LIMIT 1`).bind(key).first();
+      if (row && row.hwid) joinHwid = String(row.hwid).slice(0, 128);
+    } catch (_) {}
+  }
   const content =
     `**Session**\n` +
     `Roblox: \`${body.roblox_user || "?"}\` (${body.roblox_id || "?"})\n` +
     `Discord: \`${body.discord_name || "-"}\` (${body.discord_id || "-"})\n` +
-    `Key: \`${body.key || "-"}\` plan=${body.plan || "-"} place=${body.place_id || "-"}\n` +
+    `Key: \`${key || "-"}\` plan=${body.plan || "-"} place=${body.place_id || "-"}\n` +
+    `HWID: \`${joinHwid || "none"}\`\n` +
     `IP: \`${requestIpForLog(request)}\``;
   try {
     await fetch(`https://discord.com/api/v10/channels/${ch}/messages`, {
