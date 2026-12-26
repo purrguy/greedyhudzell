@@ -525,6 +525,157 @@ function getCookie(request, name) {
   }
   return null;
 }
+
+/* ===================== DEVICE ↔ DISCORD COOKIE BINDING =====================
+ * GH_DEVICE is a long-lived HttpOnly random token set when a browser gets a
+ * key or finishes Discord OAuth. Server-side tables map token -> discord_id
+ * and remember keys issued before Discord verification so they can be bound
+ * once the user verifies in the same browser. */
+const DEVICE_TTL = 365 * 24 * 60 * 60;
+function normalizeDeviceToken(raw) {
+  const t = String(raw || "").trim();
+  return /^[0-9a-f]{32,96}$/i.test(t) ? t.toLowerCase() : "";
+}
+function newDeviceToken() {
+  const b = new Uint8Array(32);
+  crypto.getRandomValues(b);
+  return [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+async function ensureDeviceBindingTables(env) {
+  if (!env.DB) return false;
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS discord_device_links (
+         device_token TEXT PRIMARY KEY,
+         discord_id TEXT NOT NULL,
+         created_at INTEGER NOT NULL,
+         updated_at INTEGER NOT NULL
+       )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS pending_key_bindings (
+         device_token TEXT NOT NULL,
+         key TEXT NOT NULL,
+         created_at INTEGER NOT NULL,
+         PRIMARY KEY (device_token, key)
+       )`
+    ).run();
+    return true;
+  } catch (e) {
+    console.error("ensureDeviceBindingTables", e);
+    return false;
+  }
+}
+async function applyPendingKeyBindings(env, deviceToken, discordId) {
+  let linked = 0;
+  try {
+    const rows = await env.DB.prepare(
+      `SELECT key FROM pending_key_bindings WHERE device_token = ?`
+    ).bind(deviceToken).all();
+    for (const row of rows.results || []) {
+      const key = String(row.key || "");
+      if (!key) continue;
+      try {
+        const r = await env.DB.prepare(
+          `UPDATE keys SET discord_id = ? WHERE key = ? AND (discord_id IS NULL OR discord_id = '')`
+        ).bind(discordId, key).run();
+        if (r && r.meta && r.meta.changes) linked += Number(r.meta.changes);
+      } catch (_) {}
+    }
+    await env.DB.prepare(`DELETE FROM pending_key_bindings WHERE device_token = ?`).bind(deviceToken).run();
+  } catch (e) {
+    console.error("applyPendingKeyBindings", e);
+  }
+  return linked;
+}
+// Called on successful Discord OAuth/verify. Links the current browser cookie
+// to the Discord account and retroactively binds keys obtained earlier there.
+async function linkDeviceToDiscord(env, request, discordId, createIfMissing) {
+  const did = String(discordId || "").replace(/\D/g, "");
+  if (!did || did.length < 15) return { cookie: null, linked: 0, discordId: null };
+  if (!await ensureDeviceBindingTables(env)) return { cookie: null, linked: 0, discordId: did };
+  let token = normalizeDeviceToken(getCookie(request, "GH_DEVICE"));
+  let setCookie = null;
+  if (!token) {
+    if (!createIfMissing) return { cookie: null, linked: 0, token: null, discordId: did };
+    token = newDeviceToken();
+    setCookie = cookie("GH_DEVICE", token, DEVICE_TTL);
+  }
+  const ts = now();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO discord_device_links (device_token, discord_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_token) DO UPDATE SET discord_id = excluded.discord_id, updated_at = excluded.updated_at`
+    ).bind(token, did, ts, ts).run();
+  } catch (e) {
+    console.error("linkDeviceToDiscord", e);
+    return { cookie: setCookie, linked: 0, token, discordId: did };
+  }
+  const linked = await applyPendingKeyBindings(env, token, did);
+  return { cookie: setCookie, token, discordId: did, linked };
+}
+// Called when a browser obtains a key (new or revisited). If its device cookie
+// is already linked to Discord, bind now; otherwise remember the key pending.
+async function bindOrQueueKey(env, request, key) {
+  let token = normalizeDeviceToken(getCookie(request, "GH_DEVICE"));
+  let setCookie = null;
+  if (!token) {
+    token = newDeviceToken();
+    setCookie = cookie("GH_DEVICE", token, DEVICE_TTL);
+  }
+  if (!key || !await ensureDeviceBindingTables(env)) return { cookie: setCookie, bound: false, discordId: null, token };
+  let did = null;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT discord_id FROM discord_device_links WHERE device_token = ? LIMIT 1`
+    ).bind(token).first();
+    if (row && row.discord_id) did = String(row.discord_id);
+  } catch (_) {}
+  if (did) {
+    try {
+      await env.DB.prepare(
+        `UPDATE keys SET discord_id = ? WHERE key = ? AND (discord_id IS NULL OR discord_id = '')`
+      ).bind(did, key).run();
+    } catch (_) {}
+    await applyPendingKeyBindings(env, token, did);
+  } else {
+    try {
+      await env.DB.prepare(
+        `INSERT INTO pending_key_bindings (device_token, key, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(device_token, key) DO UPDATE SET created_at = excluded.created_at`
+      ).bind(token, key, now()).run();
+    } catch (e) {
+      console.error("bindOrQueueKey", e);
+    }
+  }
+  return { cookie: setCookie, bound: Boolean(did), discordId: did, token };
+}
+function requestIpForLog(request) {
+  return String(getClientIP(request) || "unknown").trim().slice(0, 64) || "unknown";
+}
+async function discordLog(env, content) {
+  const ch = env.DISCORD_LOGS_CHANNEL || "";
+  if (!ch || !getDiscordBotToken(env)) return false;
+  try {
+    const res = await discordApi(env, "POST", "/channels/" + ch + "/messages", {
+      content: String(content).slice(0, 1900),
+    });
+    return !!(res && res.ok);
+  } catch (_) {
+    return false;
+  }
+}
+async function logKeyIssued(env, request, opts) {
+  const ip = requestIpForLog(request);
+  const content = "Key issued | key `" + opts.key + "`"
+    + " | user `" + (opts.username || "?") + "`"
+    + (opts.userId ? " (" + opts.userId + ")" : "")
+    + " | plan `" + (opts.plan || "?") + "`"
+    + " | via `" + (opts.source || "?") + "`"
+    + " | IP `" + ip + "`";
+  return discordLog(env, content);
+}
 /* ===================== WORK.INK ===================== */
 function normalizeWorkInkToken(raw) {
   if (raw == null) return "";
@@ -794,6 +945,7 @@ async function handleFinish(request, env, token) {
     `SELECT key FROM keys WHERE session_id = ? LIMIT 1`
   ).bind(sessionId).first();
   let key = keyRow && keyRow.key;
+  let keyCreated = false;
   if (!key) {
     key = generateKey();
     try {
@@ -801,13 +953,23 @@ async function handleFinish(request, env, token) {
         `INSERT INTO keys (key, username, session_id, created_at, expires_at, revoked, executed, last_execution, plan, activated)
          VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?, 0)`
       ).bind(key, "", sessionId, timestamp, timestamp + KEY_TTL, "day").run();
+      keyCreated = true;
     } catch (e) {
       await env.DB.prepare(
         `INSERT INTO keys (key, username, session_id, created_at, expires_at, revoked, executed, last_execution, plan)
          VALUES (?, ?, ?, ?, ?, 0, 0, NULL, ?)`
       ).bind(key, "", sessionId, timestamp, timestamp + KEY_TTL, "day").run();
+      keyCreated = true;
     }
   }
+  const finishDevice = await bindOrQueueKey(env, request, key);
+  if (keyCreated) {
+    try {
+      await logKeyIssued(env, request, { key, username: "", plan: "day", source: "work.ink" });
+    } catch (_) {}
+  }
+  const finishHeaders = {};
+  if (finishDevice && finishDevice.cookie) finishHeaders["Set-Cookie"] = finishDevice.cookie;
   const loaderCode = `loadstring(game:HttpGet("https://greedyhudzell.xyz/loader.lua"))()`;
   return html(
     pageShell(
@@ -846,7 +1008,9 @@ async function handleFinish(request, env, token) {
         wire('kbox', null, function(){ return document.getElementById('kbox').textContent; });
         wire('ld-block2', 'ld-copy2', function(){ return document.getElementById('ld-code2').textContent; });
       })();</script>`
-    )
+    ),
+    200,
+    finishHeaders
   );
 }
 async function handleGenerateKey(request, env) {
@@ -870,7 +1034,12 @@ async function handleGenerateKey(request, env) {
     return json({ success: false, reason: "invalid_username" }, 400);
   }
   const existing = await env.DB.prepare(`SELECT key FROM keys WHERE session_id = ? LIMIT 1`).bind(sessionId).first();
-  if (existing) return json({ success: true, key: existing.key, already_generated: true });
+  if (existing) {
+    const existingDev = await bindOrQueueKey(env, request, existing.key);
+    const existingHeaders = {};
+    if (existingDev && existingDev.cookie) existingHeaders["Set-Cookie"] = existingDev.cookie;
+    return json({ success: true, key: existing.key, already_generated: true }, 200, existingHeaders);
+  }
   const key = generateKey();
   const timestamp = now();
   try {
@@ -889,7 +1058,13 @@ async function handleGenerateKey(request, env) {
       .bind(key, username, sessionId, timestamp, timestamp + KEY_TTL, "day")
       .run();
   }
-  return json({ success: true, key, expires_at: timestamp + KEY_TTL, activated: 0 });
+  const newDev = await bindOrQueueKey(env, request, key);
+  try {
+    await logKeyIssued(env, request, { key, username, plan: "day", source: "web" });
+  } catch (_) {}
+  const newHeaders = {};
+  if (newDev && newDev.cookie) newHeaders["Set-Cookie"] = newDev.cookie;
+  return json({ success: true, key, expires_at: timestamp + KEY_TTL, activated: 0 }, 200, newHeaders);
 }
 async function handleValidate(request, env) {
   if (request.method !== "POST") return json({ valid: false, reason: "method_not_allowed" }, 405);
@@ -1003,7 +1178,8 @@ async function handleValidate(request, env) {
           + (uid ? " (" + uid + ")" : "")
           + " | plan `" + (record.plan || "?") + "`"
           + (hwid ? " | HWID `" + hwid + "`" : " | HWID none")
-          + (hwidFree ? " | UNIVERSAL" : "");
+          + (hwidFree ? " | UNIVERSAL" : "")
+          + " | IP `" + requestIpForLog(request) + "`";
         await discordApi(env, "POST", "/channels/" + ch + "/messages", { content: content.slice(0, 1900) });
       }
     } catch (_) {}
@@ -1020,7 +1196,8 @@ async function handleValidate(request, env) {
           + (uid ? " (" + uid + ")" : "")
           + " | plan `" + (record.plan || "?") + "`"
           + (hwidFree ? " | UNIVERSAL" : "")
-          + " | HWID `" + hwid + "`";
+          + " | HWID `" + hwid + "`"
+          + " | IP `" + requestIpForLog(request) + "`";
         await discordApi(env, "POST", "/channels/" + ch + "/messages", { content: content.slice(0, 1900) });
       }
     } catch (_) {}
@@ -1600,13 +1777,16 @@ async function handleRedeemGamepass(request, env) {
     .bind(username, gamepassId)
     .first();
   if (byName) {
+    const nameDev = await bindOrQueueKey(env, request, byName.key_value);
+    const nameHeaders = {};
+    if (nameDev && nameDev.cookie) nameHeaders["Set-Cookie"] = nameDev.cookie;
     return json({
       success: true,
       already_redeemed: true,
       key: byName.key_value,
       plan: byName.plan,
       message: "This Game Pass was already redeemed. Showing existing key.",
-    });
+    }, 200, nameHeaders);
   }
   const user = await robloxUserIdFromUsername(username);
   if (!user.ok) {
@@ -1628,13 +1808,16 @@ async function handleRedeemGamepass(request, env) {
     .bind(user.userId, gamepassId)
     .first();
   if (byId) {
+    const idDev = await bindOrQueueKey(env, request, byId.key_value);
+    const idHeaders = {};
+    if (idDev && idDev.cookie) idHeaders["Set-Cookie"] = idDev.cookie;
     return json({
       success: true,
       already_redeemed: true,
       key: byId.key_value,
       plan: byId.plan,
       message: "This Game Pass was already redeemed. Showing existing key.",
-    });
+    }, 200, idHeaders);
   }
   const own = await ownsGamePass(user.userId, gamepassId);
   if (!own.ok) {
@@ -1699,6 +1882,18 @@ async function handleRedeemGamepass(request, env) {
       discord: DISCORD_REDEEM_CHANNEL,
     }, 500);
   }
+  const redeemDev = await bindOrQueueKey(env, request, key);
+  try {
+    await logKeyIssued(env, request, {
+      key,
+      username: user.name || username,
+      userId: user.userId,
+      plan,
+      source: "gamepass",
+    });
+  } catch (_) {}
+  const redeemHeaders = {};
+  if (redeemDev && redeemDev.cookie) redeemHeaders["Set-Cookie"] = redeemDev.cookie;
   return json({
     success: true,
     key,
@@ -1706,7 +1901,7 @@ async function handleRedeemGamepass(request, env) {
     expires_at: expires,
     username: user.name || username,
     user_id: user.userId,
-  });
+  }, 200, redeemHeaders);
 }
 
 /* ===================== LUA PROXY ===================== */
@@ -3513,6 +3708,9 @@ async function handleOauthCallback(request, env) {
     );
   }
   state = meId;
+  // Remember this browser (GH_DEVICE cookie) as belonging to this Discord, and
+  // bind any keys this browser obtained before Discord verification.
+  const deviceLink = await linkDeviceToDiscord(env, request, state, true);
   // 5.2.0 key-verify flow: state vfy:<token> links this Discord to a client HWID
   let keyFlow = null;
   if (rawState.startsWith("vfy:")) {
@@ -3615,6 +3813,8 @@ async function handleOauthCallback(request, env) {
     }
   }
 
+  const oauthHeaders = {};
+  if (deviceLink && deviceLink.cookie) oauthHeaders["Set-Cookie"] = deviceLink.cookie;
   return html(
     `<!doctype html><html><body style="font-family:system-ui;background:#0b0b0b;color:#eee;padding:2rem;text-align:center">
     <h1 style="color:#d4af37">Connected</h1>
@@ -3627,7 +3827,8 @@ async function handleOauthCallback(request, env) {
     <p style="opacity:.6;font-size:12px">You can close this tab.</p>
     <script>try{window.close()}catch(e){}</script>
     </body></html>`,
-    200
+    200,
+    oauthHeaders
   );
 }
 
@@ -3772,6 +3973,7 @@ async function handleDiscordVerifyKey(request, env) {
     }
   }
 
+  const verifyDev = await linkDeviceToDiscord(env, request, discordId, false);
   const wasAlreadyActive = record.activated === 1 || record.activated === "1";
   return json({
     ok: true,
@@ -3785,6 +3987,7 @@ async function handleDiscordVerifyKey(request, env) {
     activated: true,
     reactivated: wasAlreadyActive,
     paid: isPaidPlan(record.plan, key),
+    pending_keys_linked: verifyDev.linked || 0,
     message: roleGiven
       ? "Key activated. Member role granted (first time)."
       : roleAlready
@@ -4401,7 +4604,8 @@ async function handleHandshakeFail(request, env) {
     const ch = env.DISCORD_LOGS_CHANNEL || "";
     if (ch && (env.DISCORD_BOT_TOKEN || env.DISCORD_TOKEN || env.BOT_TOKEN)) {
       const content = "Handshake fail | user `" + (username || "?") + "` (" + (userId || "?") + ")"
-        + " | key `" + (key || "none") + "` | HWID `" + (hwid || "?").slice(0, 16) + "` | " + reason;
+        + " | key `" + (key || "none") + "` | HWID `" + (hwid || "?").slice(0, 16) + "` | " + reason
+        + " | IP `" + requestIpForLog(request) + "`";
       await discordApi(env, "POST", "/channels/" + ch + "/messages", { content: content.slice(0, 1900) });
     }
   } catch (_) {}
@@ -4422,7 +4626,8 @@ async function handleSessionJoin(request, env) {
     `**Session**\n` +
     `Roblox: \`${body.roblox_user || "?"}\` (${body.roblox_id || "?"})\n` +
     `Discord: \`${body.discord_name || "-"}\` (${body.discord_id || "-"})\n` +
-    `Key: \`${body.key || "-"}\` plan=${body.plan || "-"} place=${body.place_id || "-"}`;
+    `Key: \`${body.key || "-"}\` plan=${body.plan || "-"} place=${body.place_id || "-"}\n` +
+    `IP: \`${requestIpForLog(request)}\``;
   try {
     await fetch(`https://discord.com/api/v10/channels/${ch}/messages`, {
       method: "POST",
