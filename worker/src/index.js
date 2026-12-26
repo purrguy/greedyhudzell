@@ -4231,6 +4231,65 @@ async function handleAdminKick(request, env) {
   return json({ success: true });
 }
 
+/* Lightweight key revalidation for the hub's live key guard.
+   POST /api/session/key-check { key, username, user_id, hwid, game }
+   - returns valid:false for missing/invalid/revoked/expired/hwid_mismatch/banned
+   - never returns the hub script and never bumps executed/last_execution
+   - first contact on an unbound non-universal key still binds HWID (same as /validate) */
+async function handleKeyCheck(request, env) {
+  if (request.method !== "POST") return json({ valid: false, reason: "method_not_allowed" }, 405);
+  let body;
+  try { body = await request.json(); } catch { return json({ valid: false, reason: "invalid_json" }, 400); }
+  const rawKey = typeof body.key === "string" ? body.key : (Array.isArray(body.keys) && typeof body.keys[0] === "string" ? body.keys[0] : "");
+  const key = rawKey.trim().replace(/\s+/g, "");
+  if (!key) return json({ valid: false, reason: "missing_key", message: "Enter a key" }, 400);
+  if (!/^[A-Za-z0-9_.:-]{6,96}$/.test(key)) return json({ valid: false, reason: "invalid_key", message: "Incorrect key/caught bypassing" });
+  const username = typeof body.username === "string" ? body.username.trim().slice(0, 64) : "";
+  const userId = String(body.user_id || body.userId || body.roblox_id || "").replace(/\D/g, "").slice(0, 20);
+  const hwid = typeof body.hwid === "string" ? body.hwid.trim().slice(0, 128) : "";
+  let record = null;
+  try {
+    record = await env.DB.prepare(`SELECT * FROM keys WHERE key = ? LIMIT 1`).bind(key).first();
+  } catch {
+    return json({ valid: false, reason: "db_unavailable", message: "Key server busy, retrying..." }, 503);
+  }
+  if (!record) return json({ valid: false, reason: "invalid_key", message: "Incorrect key/caught bypassing" });
+  if (record.revoked === 1) return json({ valid: false, reason: "revoked", message: "Key revoked" });
+  if (Number(record.expires_at) <= now()) return json({ valid: false, reason: "expired", message: "Key expired" });
+  try { await ensureBanTables(env); } catch {}
+  const ban = await isBanned(env, key, username, userId, hwid);
+  if (ban) {
+    return json({ valid: false, reason: "banned", banned: true, message: ban.reason || "You are banned from Greedy Hudzell" });
+  }
+  const hwidFree = Number(record.hwid_free) === 1;
+  if (!hwidFree && hwid) {
+    if (!record.hwid) {
+      try {
+        await env.DB.prepare(`UPDATE keys SET hwid = ?, username = ? WHERE key = ?`).bind(hwid, username, key).run();
+        record.hwid = hwid;
+      } catch {}
+    } else if (record.hwid !== hwid) {
+      return json({ valid: false, reason: "hwid_mismatch", message: "Key bound to another machine (/reset-hwid)" });
+    } else if (username && record.username !== username) {
+      try { await env.DB.prepare(`UPDATE keys SET username = ? WHERE key = ?`).bind(username, key).run(); } catch {}
+    }
+  }
+  const plan = record.plan || "day";
+  return json({
+    valid: true,
+    key,
+    plan,
+    expires_at: record.expires_at,
+    paid: isPaidPlan(plan, key),
+    testing: record.testing === 1,
+    hwid_free: hwidFree,
+    hwid_bound: Boolean(record.hwid),
+    username: record.username || username,
+    discord_id: record.discord_id || null,
+    game: typeof body.game === "string" ? body.game.trim().toLowerCase() : "legacy",
+  });
+}
+
 async function handleKickCheck(request, env, url) {
   await ensureBanTables(env);
   const userId = url.searchParams.get("userId") || "";
@@ -4551,6 +4610,7 @@ export default {
       if (request.method === "POST" && path === "/admin/rewire") return await handleAdminRewire(request, env);
       if (request.method === "POST" && path === "/admin/reset-hwid") return await handleAdminResetHwid(request, env);
       if (request.method === "GET" && path === "/api/session/kick-check") return await handleKickCheck(request, env, url);
+      if (request.method === "POST" && path === "/api/session/key-check") return await handleKeyCheck(request, env);
       if (request.method === "GET" && path === "/api/session/message-check") return await handleMessageCheck(request, env, url);
       if (request.method === "POST" && path === "/api/session/exec") return await handleSessionExec(request, env);
       if (request.method === "POST" && path === "/api/session/level") return await handleSessionLevel(request, env);
