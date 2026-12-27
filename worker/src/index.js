@@ -4637,6 +4637,96 @@ async function handleHandshakeFail(request, env) {
   return json({ ok: true });
 }
 
+/* Feature failure reports from the hub -> D1 + Discord logs channel. */
+async function handleFeatureFail(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "invalid_json" }, 400);
+  }
+  const clean = (v, max) =>
+    String(v == null ? "" : v).replace(/[`\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  const raw = (v, max) =>
+    String(v == null ? "" : v).trim().slice(0, max);
+  const feature = clean(body.feature, 160);
+  const functionName = clean(body.function_name || body.function || body.func, 200);
+  const error = clean(body.error || body.err || body.reason, 700);
+  const stack = raw(body.stack, 1200);
+  const username = clean(body.username, 64);
+  const userId = String(body.user_id || body.userId || "").replace(/\D/g, "").slice(0, 32);
+  const discordName = clean(body.discord_name, 64);
+  const discordId = String(body.discord_id || body.discordId || "").replace(/\D/g, "").slice(0, 32);
+  const key = clean(body.key, 96);
+  const hwid = clean(body.hwid, 128);
+  const executor = clean(body.executor, 160);
+  const sunc = clean(body.sunc || body.unc, 160);
+  const placeId = clean(body.place_id, 32);
+  const placeVersion = clean(body.place_version || body.game_version, 32);
+  const gameId = clean(body.game_id, 32);
+  const jobId = clean(body.job_id, 80);
+  if (!feature && !error) return json({ ok: false, reason: "missing_fields" }, 400);
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS feature_failures (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         feature TEXT,
+         function_name TEXT,
+         error TEXT,
+         stack TEXT,
+         username TEXT,
+         user_id TEXT,
+         discord_id TEXT,
+         discord_name TEXT,
+         key TEXT,
+         hwid TEXT,
+         executor TEXT,
+         sunc TEXT,
+         place_id TEXT,
+         place_version TEXT,
+         game_id TEXT,
+         job_id TEXT,
+         ip TEXT,
+         created_at INTEGER NOT NULL
+       )`
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO feature_failures
+       (feature, function_name, error, stack, username, user_id, discord_id, discord_name,
+        key, hwid, executor, sunc, place_id, place_version, game_id, job_id, ip, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        feature, functionName, error, stack, username, userId, discordId, discordName,
+        key, hwid, executor, sunc, placeId, placeVersion, gameId, jobId,
+        requestIpForLog(request), now()
+      )
+      .run();
+  } catch (e) {
+    console.error("feature_fail_insert", String(e && e.message ? e.message : e));
+  }
+  try {
+    const content =
+      `**Feature failed**\n` +
+      `Feature: \`${feature || "?"}\`\n` +
+      `Function: \`${functionName || "?"}\`\n` +
+      `Error: \`${error || "?"}\`\n` +
+      `User: \`${username || "?"}\`${userId ? ` (${userId})` : ""}` +
+      (discordName || discordId
+        ? ` · Discord: \`${discordName || "?"}\`${discordId ? ` (${discordId})` : ""}`
+        : "") + `\n` +
+      `Key: \`${key || "?"}\`\n` +
+      `Executor: \`${executor || "?"}\`\n` +
+      `sUNC: \`${sunc || "?"}\`\n` +
+      `Game: place \`${placeId || "?"}\` v\`${placeVersion || "?"}\` (universe \`${gameId || "?"}\`)\n` +
+      `JobId: \`${jobId || "?"}\`\n` +
+      `HWID: \`${hwid || "none"}\`\n` +
+      `IP: \`${requestIpForLog(request)}\``;
+    await discordLog(env, content.slice(0, 1900));
+  } catch (_) {}
+  return json({ ok: true });
+}
+
 async function handleSessionJoin(request, env) {
   let body;
   try {
@@ -4858,6 +4948,7 @@ export default {
       if (request.method === "POST" && path === "/api/discord/create-webhook") return await handleCreateWebhook(request, env);
       if (request.method === "POST" && path === "/api/session/join") return await handleSessionJoin(request, env);
       if (request.method === "POST" && path === "/api/session/handshake-fail") return await handleHandshakeFail(request, env);
+      if (request.method === "POST" && path === "/api/session/feature-fail") return await handleFeatureFail(request, env);
       if (request.method === "GET" && path === "/admin/stats") return await handleAdminStats(request, env);
       if (request.method === "GET" && (path === "/admin/keys-by-discord" || path === "/admin/keys")) {
         return await handleAdminKeysByDiscord(request, env);
