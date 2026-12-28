@@ -109,6 +109,11 @@ function plain(body, status = 200) {
     },
   });
 }
+function isBrowserRequest(request) {
+  const ua = String(request.headers.get("user-agent") || "").toLowerCase();
+  const sec = String(request.headers.get("sec-fetch-mode") || "").toLowerCase();
+  return ua.includes("mozilla/") || sec === "navigate" || sec === "nested-navigate" || sec === "iframe";
+}
 function now() {
   return Math.floor(Date.now() / 1000);
 }
@@ -4698,7 +4703,8 @@ async function handleFeatureFail(request, env) {
   const executor = clean(body.executor, 160);
   const sunc = clean(body.sunc || body.unc, 160);
   const placeId = clean(body.place_id, 32);
-  const placeVersion = clean(body.place_version || body.game_version, 32);
+  const placeVersion = clean(body.place_version, 32);
+  const gameVersion = clean(body.game_version, 48);
   const gameId = clean(body.game_id, 32);
   const jobId = clean(body.job_id, 80);
   if (!feature && !error) return json({ ok: false, reason: "missing_fields" }, 400);
@@ -4720,21 +4726,23 @@ async function handleFeatureFail(request, env) {
          sunc TEXT,
          place_id TEXT,
          place_version TEXT,
+         game_version TEXT,
          game_id TEXT,
          job_id TEXT,
          ip TEXT,
          created_at INTEGER NOT NULL
        )`
     ).run();
+    try { await env.DB.prepare(`ALTER TABLE feature_failures ADD COLUMN game_version TEXT`).run(); } catch (_) {}
     await env.DB.prepare(
       `INSERT INTO feature_failures
        (feature, function_name, error, stack, username, user_id, discord_id, discord_name,
-        key, hwid, executor, sunc, place_id, place_version, game_id, job_id, ip, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        key, hwid, executor, sunc, place_id, place_version, game_version, game_id, job_id, ip, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         feature, functionName, error, stack, username, userId, discordId, discordName,
-        key, hwid, executor, sunc, placeId, placeVersion, gameId, jobId,
+        key, hwid, executor, sunc, placeId, placeVersion, gameVersion, gameId, jobId,
         requestIpForLog(request), now()
       )
       .run();
@@ -4742,6 +4750,8 @@ async function handleFeatureFail(request, env) {
     console.error("feature_fail_insert", String(e && e.message ? e.message : e));
   }
   try {
+    const gvRaw = gameVersion || placeVersion;
+    const gameLabel = gvRaw ? (/^(v|place )/i.test(gvRaw) ? gvRaw : `v${gvRaw}`) : "?";
     const content =
       `**Feature failed**\n` +
       `Feature: \`${feature || "?"}\`\n` +
@@ -4754,7 +4764,7 @@ async function handleFeatureFail(request, env) {
       `Key: \`${key || "?"}\`\n` +
       `Executor: \`${executor || "?"}\`\n` +
       `sUNC: \`${sunc || "?"}\`\n` +
-      `Game: place \`${placeId || "?"}\` v\`${placeVersion || "?"}\` (universe \`${gameId || "?"}\`)\n` +
+      `Game: PARKOUR Legacy \`${gameLabel}\` (place \`${placeId || "?"}\`, universe \`${gameId || "?"}\`)\n` +
       `JobId: \`${jobId || "?"}\`\n` +
       `HWID: \`${hwid || "none"}\`\n` +
       `IP: \`${requestIpForLog(request)}\``;
@@ -4857,8 +4867,14 @@ export default {
         });
       }
       if (path === "/loader.lua") return proxySecret(env, "greedyloader.lua");
-      if (path === "/hub/legacy.lua") return proxySecretCached(env, "hub_legacy.lua", 120);
-      if (path === "/hub/reborn.lua") return proxySecretCached(env, "hub_reborn.lua", 120);
+      if (path === "/hub/legacy.lua") {
+        if (isBrowserRequest(request)) return plain("Not found", 404);
+        return proxySecretCached(env, "hub_legacy.lua", 120);
+      }
+      if (path === "/hub/reborn.lua") {
+        if (isBrowserRequest(request)) return plain("Not found", 404);
+        return proxySecretCached(env, "hub_reborn.lua", 120);
+      }
       if (path === "/script.lua") return plain("gone: hub ships inside /validate since 5.2.0", 410);
       if (path === "/library.lua") return proxyGithub("greedylibrary.lua");
       if (path === "/modules.lua") return proxyGithub("greedymodules.lua");
