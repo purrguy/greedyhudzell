@@ -1263,16 +1263,13 @@ async function handleValidate(request, env) {
       if (link && link.discord_id) verified = true;
     } catch (_) {}
   }
-  const script = await fetchSecretScript(env, testing);
+  // Key validation only. The hub script is served separately by the server
+  // (/hub/legacy.lua -> latest obfuscated build), never embedded here.
   const hubGame = String(body.base_game || body.game || "legacy").toLowerCase() === "reborn" ? "reborn" : "legacy";
-  const hubUrl = hubGame === "reborn"
-    ? "https://lime.purrguy.me/s/Q3ATHP"
-    : "https://greedyhudzell.xyz/hub/legacy.lua";
   return json({
     valid: true,
     key,
     game: hubGame === "reborn" ? "reborn" : "parkour",
-    hub_url: hubUrl,
     expires_at: record.expires_at,
     plan: record.plan || "day",
     username: username,
@@ -1285,8 +1282,6 @@ async function handleValidate(request, env) {
     testing,
     hwid_bound: Boolean(record.hwid),
     hwid_free: hwidFree,
-    script: script.ok ? script.script : null,
-    script_error: script.ok ? null : script.reason,
   });
 }
 
