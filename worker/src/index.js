@@ -1264,10 +1264,15 @@ async function handleValidate(request, env) {
     } catch (_) {}
   }
   const script = await fetchSecretScript(env, testing);
+  const hubGame = String(body.base_game || body.game || "legacy").toLowerCase() === "reborn" ? "reborn" : "legacy";
+  const hubUrl = hubGame === "reborn"
+    ? "https://lime.purrguy.me/s/Q3ATHP"
+    : "https://greedyhudzell.xyz/hub/legacy.lua";
   return json({
     valid: true,
     key,
-    game: "parkour",
+    game: hubGame === "reborn" ? "reborn" : "parkour",
+    hub_url: hubUrl,
     expires_at: record.expires_at,
     plan: record.plan || "day",
     username: username,
@@ -1948,6 +1953,42 @@ async function proxySecret(env, file) {
   const text = await res.text();
   if (!text || text.length < 40) return plain(`${file} empty`, 404);
   return plain(text, 200);
+}
+async function proxySecretCached(env, file, ttlSec = 120) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = `https://greedyhudzell.xyz/__secret-cache/${file}`;
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) return hit;
+    } catch (_) {}
+  }
+  const token = env.GITHUB_TOKEN || "";
+  if (!token) return plain("hub not published", 503);
+  const repo = env.GH_SECRET_REPO || "purrguy/gh-secret";
+  const res = await fetch(`https://api.github.com/repos/${repo}/contents/${file}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github.raw", "User-Agent": "greedyhudzell-worker" },
+  });
+  if (!res.ok) return plain(`${file} not found`, 404);
+  const text = await res.text();
+  if (!text || text.length < 40) return plain(`${file} empty`, 404);
+  const headers = {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "no-cache",
+    ...corsHeaders,
+  };
+  if (cache) {
+    try {
+      await cache.put(cacheKey, new Response(text, {
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": `public, max-age=${ttlSec}`,
+          ...corsHeaders,
+        },
+      }));
+    } catch (_) {}
+  }
+  return new Response(text, { headers });
 }
 
 /* ===================== OBFUSCATOR v2 (Shamir layer + API + long-bracket) ===================== */
@@ -4821,6 +4862,8 @@ export default {
         });
       }
       if (path === "/loader.lua") return proxySecret(env, "greedyloader.lua");
+      if (path === "/hub/legacy.lua") return proxySecretCached(env, "hub_legacy.lua", 120);
+      if (path === "/hub/reborn.lua") return proxySecretCached(env, "hub_reborn.lua", 120);
       if (path === "/script.lua") return plain("gone: hub ships inside /validate since 5.2.0", 410);
       if (path === "/library.lua") return proxyGithub("greedylibrary.lua");
       if (path === "/modules.lua") return proxyGithub("greedymodules.lua");
